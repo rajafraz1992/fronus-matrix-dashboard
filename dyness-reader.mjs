@@ -1,29 +1,28 @@
 import http from "node:http";
+import fs from "node:fs";
 import {createHash,createHmac,timingSafeEqual} from "node:crypto";
-const required=["DYNESS_ID","DYNESS_SECRET","DYNESS_SN","READER_TOKEN_HASH"];
+const required=["DYNESS_ID","DYNESS_SECRET","DYNESS_SN","READER_TOKEN_HASH","DASH_TOKEN_HASH","PV9000_ID","PV14000_ID"];
 if(required.some(k=>!process.env[k])) throw new Error("Missing reader environment");
-const expected=Buffer.from(process.env.READER_TOKEN_HASH,"hex");
+const page=fs.readFileSync(new URL("./solar-kpi.html",import.meta.url));
 const fields=["soc","soh","batteryVoltage","batteryCurrent","batteryStatus","cycleCount","maxChargeCurrent","maxDischargeCurrent","bmsBoardTemp","cellMaxTemperature","cellMinTemperature","chargeTemperatureUpperLimit","chargeTemperatureLowLimit","dischargeTemperatureUpperLimit","dischargeTemperatureLowLimit","moduleHighVoltageUpperLimit","moduleLowVoltage","moduleUnderVoltage","cellTempList","cellVoltageList","cellMinVoltage","cellMaxVoltage"];
-let lastAttempt=0,last=null,pending=null;
-async function read(){
- if(pending)return pending;
- if(Date.now()-lastAttempt<60000){if(last)return last;throw new Error("Cooling down");}
- lastAttempt=Date.now();
- pending=(async()=>{const path="/v2/GetRealTimeDataBySN",body=JSON.stringify({deviceSn:process.env.DYNESS_SN}),date=new Date().toUTCString();
+const cache=new Map();
+async function cached(name,ttl,fn){let x=cache.get(name)||{at:0,value:null,pending:null};cache.set(name,x);if(x.pending)return x.pending;if(Date.now()-x.at<ttl)return x.value;x.at=Date.now();x.pending=fn().then(value=>{x.value=value;return value}).catch(()=>{x.value=null;return null}).finally(()=>{x.pending=null});return x.pending;}
+async function battery(){return cached("battery",60000,async()=>{const path="/v2/GetRealTimeDataBySN",body=JSON.stringify({deviceSn:process.env.DYNESS_SN}),date=new Date().toUTCString();
  const md5=createHash("md5").update(body).digest("base64");
- const signature=createHmac("sha1",process.env.DYNESS_SECRET).update(["POST",md5,"application/json",date,path].join("\n")).digest("base64");
- const response=await fetch("https://open-api.dyness.com/openapi/ems-device"+path,{method:"POST",headers:{"Content-Type":"application/json;charset=UTF-8","Content-MD5":md5,Date:date,Authorization:"API "+process.env.DYNESS_ID+":"+signature},body,signal:AbortSignal.timeout(15000),redirect:"error"});
- const j=await response.json(); const info=j?.data?.batteryInfo;
- if(!response.ok||!["0","200"].includes(String(j.code))&&!j.success||!info||info.soc==null||info.batteryVoltage==null)throw new Error("Unavailable");
- last={ok:true,receivedTime:Date.now(),batteryInfo:Object.fromEntries(fields.filter(k=>info[k]!=null).map(k=>[k,info[k]]))};return last;
- })().catch(e=>{last=null;throw e}).finally(()=>{pending=null});return pending;
-}
-const send=(res,status,value)=>{res.writeHead(status,{"Content-Type":"application/json","Cache-Control":"no-store","X-Content-Type-Options":"nosniff"});res.end(JSON.stringify(value));};
+ const sig=createHmac("sha1",process.env.DYNESS_SECRET).update(["POST",md5,"application/json",date,path].join("\n")).digest("base64");
+ const r=await fetch("https://open-api.dyness.com/openapi/ems-device"+path,{method:"POST",headers:{"Content-Type":"application/json;charset=UTF-8","Content-MD5":md5,Date:date,Authorization:"API "+process.env.DYNESS_ID+":"+sig},body,signal:AbortSignal.timeout(15000),redirect:"error"});
+ const j=await r.json(),info=j?.data?.batteryInfo;if(!r.ok||!["0","200"].includes(String(j.code))&&!j.success||!info||info.soc==null||info.batteryVoltage==null)throw Error("Unavailable");
+ return {ok:true,receivedTime:Date.now(),batteryInfo:Object.fromEntries(fields.filter(k=>info[k]!=null).map(k=>[k,info[k]]))};});}
+function get(d,...keys){for(const k of keys){const v=d[k];if(v!==null&&v!==undefined&&v!==""&&Number.isFinite(Number(v)))return Number(v)}return null}
+function timestamp(d){const a=d.realTime||d.serverTime||d.timestamp||d.receivedAt;if(typeof a==="number")return a>1e12?a:a*1000;if(typeof a!=="string")return null;const m=a.match(/^(\d{2})-(\d{2})-(\d{4}) (\d{2}):(\d{2})(?::(\d{2}))?$/);const t=m?Date.UTC(+m[3],+m[2]-1,+m[1],+m[4]-5,+m[5],+(m[6]||0)):Date.parse(a);return Number.isFinite(t)?t:null}
+async function pv(id){for(const url of ["https://inverterzone.com/api/getRealtimeData","https://inverterzone.com/data-api/getRealtimeData"]){try{const r=await fetch(url,{method:"POST",headers:{"Content-Type":"application/x-www-form-urlencoded","Accept":"application/json","User-Agent":"RajaSolarSystem/1.0 Android"},body:new URLSearchParams({deviceId:id}),signal:AbortSignal.timeout(10000),redirect:"error"});if(!r.ok)continue;let d=await r.json();for(let i=0;i<7;i++){if(Array.isArray(d)){d=d[0];continue}if(!d||typeof d!=="object"||d.ok===false)throw Error();const v=["dataDTO","data","result","reading","telemetry"].map(k=>d[k]).find(v=>v&&typeof v==="object");if(!v)break;d=v}if(d.deviceId&&String(d.deviceId).replace(/[^a-z0-9]/gi,"").toLowerCase()!==id.toLowerCase())continue;const solar=get(d,"solarW","solarWatts","pvWatts","PV_Total_Power"),load=get(d,"acOutW","loadWatts","loadPower");if(solar===null||load===null)continue;return {solar,load,grid:get(d,"gridW","gridWatts"),voltage:get(d,"gridV","gridVoltage"),temp:get(d,"heatSinkDegC","heatSinkTemperature"),sourceTime:timestamp(d),receivedTime:Date.now()};}catch{}}return null}
+async function matrix(){const r=await fetch("https://fronus-matrix-dashboard.onrender.com/api/matrix",{signal:AbortSignal.timeout(15000),redirect:"error"});if(!r.ok)return null;const d=await r.json();if(d.success!==true||String(d.deviceId)!=="221101401")return null;return {load:get(d,"acOutW","loadWatts"),grid:get(d,"gridW","gridWatts"),soc:get(d,"batteryPercentage","battPercent"),power:get(d,"batteryPowerRawWatts","batteryPowerWatts"),mode:String(d.batteryMode||""),voltage:get(d,"batteryVoltage","battV"),gridV:get(d,"gridV","gridVoltage"),sourceTime:timestamp(d),receivedTime:Date.now()}}
+function auth(req,key){const supplied=(req.headers.authorization||"").match(/^Bearer ([A-Za-z0-9_-]{43})$/)?.[1]||"";const hash=createHash("sha256").update(supplied).digest(),expected=Buffer.from(process.env[key],"hex");return expected.length===hash.length&&timingSafeEqual(expected,hash)}
+const send=(res,status,value)=>{res.writeHead(status,{"Content-Type":"application/json","Cache-Control":"no-store","X-Content-Type-Options":"nosniff","Referrer-Policy":"no-referrer"});res.end(JSON.stringify(value));};
 http.createServer(async(req,res)=>{
  if(req.method==="GET"&&req.url==="/healthz")return send(res,200,{ok:true});
- if(req.method!=="GET"||req.url!=="/v1/battery")return send(res,404,{ok:false});
- const supplied=(req.headers.authorization||"").match(/^Bearer ([A-Za-z0-9_-]{43})$/)?.[1]||"";
- const hash=createHash("sha256").update(supplied).digest();
- if(expected.length!==hash.length||!timingSafeEqual(expected,hash))return send(res,401,{ok:false});
- try{send(res,200,await read());}catch{send(res,503,{ok:false,error:"Dyness temporarily unavailable"});}
+ if(req.method==="GET"&&req.url==="/"){res.writeHead(200,{"Content-Type":"text/html; charset=utf-8","Cache-Control":"no-store","Referrer-Policy":"no-referrer","X-Content-Type-Options":"nosniff","Content-Security-Policy":"default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"});return res.end(page);}
+ if(req.method==="GET"&&req.url==="/v1/dashboard"){if(!auth(req,"DASH_TOKEN_HASH"))return send(res,401,{ok:false});const [pv9000,pv14000,m,bat]=await Promise.all([cached("pv9000",5000,()=>pv(process.env.PV9000_ID)),cached("pv14000",5000,()=>pv(process.env.PV14000_ID)),cached("matrix",60000,matrix),battery()]);return send(res,200,{ok:true,pv9000,pv14000,matrix:m,battery:bat});}
+ if(req.method==="GET"&&req.url==="/v1/battery"){if(!auth(req,"READER_TOKEN_HASH"))return send(res,401,{ok:false});const b=await battery();return b?send(res,200,b):send(res,503,{ok:false,error:"Dyness temporarily unavailable"});}
+ return send(res,404,{ok:false});
 }).listen(Number(process.env.PORT||10000),"0.0.0.0");
